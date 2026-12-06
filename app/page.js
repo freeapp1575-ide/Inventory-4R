@@ -359,7 +359,7 @@ export default function InventoryApp() {
       <div className="min-h-screen bg-[#f4f6f9] flex items-center justify-center p-4">
         <div className="bg-white rounded-xl shadow-lg w-full max-w-md overflow-hidden border border-slate-100">
           <div className="bg-[#6777ef] text-white p-6 text-center">
-            <h1 className="text-xl font-extrabold tracking-wider">INVENTORY 4R V2</h1>
+            <h1 className="text-xl font-extrabold tracking-wider">INVENTORY 4R</h1>
             <p className="text-xs text-indigo-100 mt-1">Database Spare Part 4R (1.279 Item) — Google Sheets + Vercel</p>
           </div>
           <form onSubmit={handleLogin} className="p-6 space-y-4">
@@ -405,8 +405,8 @@ export default function InventoryApp() {
     <div className="min-h-screen flex">
       <aside className="w-60 bg-white shadow-sm border-r border-slate-100 fixed inset-y-0 left-0 z-30 no-print hidden md:flex flex-col">
         <div className="h-16 flex items-center justify-center font-extrabold tracking-widest text-sm text-[#191d21] border-b border-slate-100 px-3 text-center">
-          INVENTORY 4R V2
-        </div>
+          INVENTORY 4R
+    </div>
         <nav className="p-3 space-y-1 flex-1 overflow-y-auto text-sm">
           <button onClick={() => setPage("dashboard")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="dashboard"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Dashboard</button>
 
@@ -467,7 +467,7 @@ export default function InventoryApp() {
             <>
               <div className="bg-white rounded-md p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h1 className="text-xl font-bold">INVENTORY 4R V2</h1>
+                  <h1 className="text-xl font-bold">INVENTORY 4R</h1>
                   <p className="text-xs text-slate-500">Login sebagai <strong>{authUser.name}</strong> ({authUser.role})</p>
                 </div>
                 {canManageWarehouse && (
