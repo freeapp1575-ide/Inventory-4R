@@ -1,22 +1,24 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import fallbackItems from "../data/fallback_data.json";
 
 const DEFAULT_LINES = ["PUA LINE", "MOTOR LINE", "PP LINE", "MCVT LINE", "FLEXY LINE", "DPS LINE", "TRF LINE"];
+const DEFAULT_SIMPAN = ["WAREHOUSE", "RAK 4R", "Lemari Sliding Office"];
+const DEFAULT_SUPPLIERS = ["PT Misumi Indonesia", "PT SMC Automation Indonesia", "PT Keyence Indonesia", "PT Mitsubishi Electric", "PT Fuji Electric Indonesia"];
 
 const ROLE_DEFINITIONS = [
   {
     name: "Super Admin",
     badge: "bg-indigo-100 text-indigo-700",
-    desc: "Akses penuh seluruh modul: kelola akun pengguna, reset password, hak akses, master sparepart, transaksi masuk/keluar, dan cetak laporan.",
-    perms: ["Dashboard", "Data Sparepart (CRUD)", "Barang Masuk & Keluar", "Laporan & Print PDF/CSV", "Manajemen Akun & Role"]
+    desc: "Akses penuh seluruh modul: kelola akun pengguna, reset password, hak akses, Backup & Restore database, Data Barang, Perusahaan (Supplier & Mesin/Line), transaksi masuk/keluar, dan cetak laporan.",
+    perms: ["Dashboard", "Data Barang & Perusahaan", "Barang Masuk & Keluar", "Laporan & Print PDF/Excel", "Manajemen User & Backup/Restore"]
   },
   {
     name: "Admin Gudang",
     badge: "bg-emerald-100 text-emerald-700",
-    desc: "Mengelola master sparepart, mencatat transaksi barang masuk & keluar, serta mencetak laporan (Print PDF / Export CSV).",
-    perms: ["Dashboard", "Data Sparepart (CRUD)", "Barang Masuk & Keluar", "Laporan & Print PDF/CSV"]
+    desc: "Mengelola Data Barang, Perusahaan (Supplier & Mesin/Line), mencatat transaksi barang masuk & keluar, serta mencetak laporan (Print PDF / Export Excel & CSV).",
+    perms: ["Dashboard", "Data Barang & Perusahaan", "Barang Masuk & Keluar", "Laporan & Print PDF/Excel"]
   },
   {
     name: "Teknisi Maintenance",
@@ -45,12 +47,57 @@ function todayISO() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function parseCsvLine(line, delim) {
+  const res = [];
+  let cur = "", inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') { cur += '"'; i++; }
+      else inQuotes = !inQuotes;
+    } else if (ch === delim && !inQuotes) {
+      res.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  res.push(cur.trim());
+  return res;
+}
+
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export default function InventoryApp() {
   const [page, setPage] = useState("dashboard");
+  const [openDataBarang, setOpenDataBarang] = useState(true);
+  const [openPerusahaan, setOpenPerusahaan] = useState(true);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
   const [items, setItems] = useState(fallbackItems);
   const [trxIn, setTrxIn] = useState([]);
   const [trxOut, setTrxOut] = useState([]);
   const [users, setUsers] = useState(DEFAULT_USERS);
+  const [masterRows, setMasterRows] = useState([]);
+  const [newMasterVal, setNewMasterVal] = useState("");
+
   const [authUser, setAuthUser] = useState(null);
   const [loginUser, setLoginUser] = useState("superadmin");
   const [loginPass, setLoginPass] = useState("");
@@ -70,6 +117,11 @@ export default function InventoryApp() {
   const [partModal, setPartModal] = useState(null);
   const [trxModal, setTrxModal] = useState(null);
   const [userModal, setUserModal] = useState(null);
+  const [csvModalOpen, setCsvModalOpen] = useState(false);
+  const [csvMode, setCsvMode] = useState("append");
+
+  const jsonRestoreRef = useRef(null);
+  const csvImportRef = useRef(null);
 
   const isSuperAdmin = authUser?.role === "Super Admin";
   const isAdminGudang = authUser?.role === "Admin Gudang";
@@ -77,7 +129,7 @@ export default function InventoryApp() {
 
   function notify(msg, type = "success") {
     setToast({ msg, type });
-    setTimeout(() => setToast(null), 3500);
+    setTimeout(() => setToast(null), 4000);
   }
 
   async function fetchAll() {
@@ -91,6 +143,9 @@ export default function InventoryApp() {
         setTrxOut(json.data.trxOut || []);
         if (json.data.users && json.data.users.length) {
           setUsers(json.data.users);
+        }
+        if (Array.isArray(json.data.masterRows)) {
+          setMasterRows(json.data.masterRows);
         }
         setSyncStatus("connected");
       } else if (json.status === "fallback") {
@@ -113,6 +168,12 @@ export default function InventoryApp() {
     } catch {}
   }, []);
 
+  function goPage(target) {
+    setPage(target);
+    setNewMasterVal("");
+    setMobileMenuOpen(false);
+  }
+
   function handleLogin(e) {
     e.preventDefault();
     const u = users.find(
@@ -124,7 +185,7 @@ export default function InventoryApp() {
     }
     setLoginError("");
     setAuthUser(u);
-    setPage("dashboard");
+    goPage("dashboard");
     try { sessionStorage.setItem("INV_AUTH_USER_V2", JSON.stringify(u)); } catch {}
     notify(`Selamat datang, ${u.name} (${u.role})`);
   }
@@ -132,7 +193,7 @@ export default function InventoryApp() {
   function handleLogout() {
     setAuthUser(null);
     setLoginPass("");
-    setPage("dashboard");
+    goPage("dashboard");
     try { sessionStorage.removeItem("INV_AUTH_USER_V2"); } catch {}
   }
 
@@ -160,6 +221,35 @@ export default function InventoryApp() {
     }
   }
 
+  const masterLists = useMemo(() => {
+    const buildList = (cat, partField, defaults = []) => {
+      const map = new Map();
+      masterRows.filter((r) => r.category === cat).forEach((r) => {
+        const name = String(r.name || "").trim();
+        if (name && name !== "-") map.set(name.toLowerCase(), { id: r.id, name, fromSheet: true });
+      });
+      items.forEach((it) => {
+        const name = String(it[partField] || "").trim();
+        if (name && name !== "-" && !map.has(name.toLowerCase())) {
+          map.set(name.toLowerCase(), { id: null, name, fromSheet: false });
+        }
+      });
+      defaults.forEach((d) => {
+        if (!map.has(d.toLowerCase())) map.set(d.toLowerCase(), { id: null, name: d, fromSheet: false });
+      });
+      return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+    };
+
+    return {
+      mfg: buildList("mfg", "mfg", []),
+      simpan: buildList("simpan", "simpan", DEFAULT_SIMPAN),
+      supplier: buildList("supplier", "supplier", DEFAULT_SUPPLIERS),
+      mesin: buildList("mesin", "mesin", DEFAULT_LINES)
+    };
+  }, [masterRows, items]);
+
+  const mfgList = useMemo(() => masterLists.mfg.map((x) => x.name), [masterLists]);
+
   const stats = useMemo(() => {
     let totalStock = 0, aman = 0, min = 0, kurang = 0;
     const alertList = [];
@@ -173,8 +263,6 @@ export default function InventoryApp() {
     alertList.sort((a, b) => (Number(a.stockAkhir) || 0) - (Number(b.stockAkhir) || 0));
     return { totalStock, aman, min, kurang, alertList };
   }, [items]);
-
-  const mfgList = useMemo(() => [...new Set(items.map((i) => i.mfg).filter(Boolean))].sort(), [items]);
 
   const filteredParts = useMemo(() => {
     const q = search.toLowerCase();
@@ -234,6 +322,35 @@ export default function InventoryApp() {
     if (r.ok) {
       if (r.fallback) setItems((prev) => prev.filter((x) => x.id !== it.id));
       notify("Sparepart dihapus.", "warn");
+    }
+  }
+
+  async function handleAddMaster(e, category) {
+    e.preventDefault();
+    if (!canManageWarehouse) return;
+    const val = newMasterVal.trim();
+    if (!val) return;
+    const r = await postGas("add_master", { category, name: val });
+    if (r.ok) {
+      if (r.fallback) {
+        setMasterRows((prev) => [...prev, { id: `MST-${Date.now()}`, category, name: val }]);
+      }
+      setNewMasterVal("");
+      notify(`"${val}" berhasil ditambahkan.`);
+    }
+  }
+
+  async function handleDeleteMaster(row) {
+    if (!canManageWarehouse) return;
+    if (!row.id) {
+      notify("Item ini berasal otomatis dari data MASTER_PART / default bawaan.", "warn");
+      return;
+    }
+    if (!confirm(`Hapus "${row.name}"?`)) return;
+    const r = await postGas("delete_master", { id: row.id });
+    if (r.ok) {
+      if (r.fallback) setMasterRows((prev) => prev.filter((x) => x.id !== row.id));
+      notify(`"${row.name}" dihapus.`, "warn");
     }
   }
 
@@ -331,21 +448,195 @@ export default function InventoryApp() {
     }
   }
 
-  function exportCsv() {
-    const headers = ["SELF ID","PART NAME","TYPE","MFG","MESIN","SIMPAN","STOCK AKHIR","SAFETY STOCK","BALANCE","JUDGE","NO. PART REG"];
+  // BACKUP & RESTORE + BULK CSV IMPORT
+  function handleDownloadBackupJson() {
+    const snapshot = {
+      app: "INVENTORY 4R",
+      exportedAt: new Date().toISOString(),
+      items,
+      trxIn,
+      trxOut,
+      users,
+      masterRows
+    };
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" });
+    triggerDownload(blob, `backup_inventory_v2_${todayISO()}.json`);
+    notify("File backup JSON berhasil diunduh.");
+  }
+
+  function handleRestoreJsonFile(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const parsed = JSON.parse(reader.result);
+        if (!parsed || !Array.isArray(parsed.items)) {
+          notify("File bukan backup JSON yang valid.", "error");
+          return;
+        }
+        if (!confirm(`Restore database berisi ${parsed.items.length} sparepart ke Google Sheets? Data saat ini akan diganti.`)) return;
+
+        // Kompatibel dengan backup versi Offline (mfgs/suppliers/mesinList/simpanList) maupun Online (masterRows)
+        let restoredMasterRows = Array.isArray(parsed.masterRows) ? parsed.masterRows : [];
+        if (restoredMasterRows.length === 0) {
+          const pushCat = (arr, cat) => (arr || []).forEach((v, i) => {
+            if (v && v !== "-") restoredMasterRows.push({ id: `MST-${cat.toUpperCase()}-${i + 1}`, category: cat, name: String(v) });
+          });
+          pushCat(parsed.mfgs, "mfg");
+          pushCat(parsed.simpanList, "simpan");
+          pushCat(parsed.suppliers, "supplier");
+          pushCat(parsed.mesinList, "mesin");
+        }
+
+        const restoredUsers = Array.isArray(parsed.users) && parsed.users.length > 0
+          ? parsed.users.map((u, idx) => ({
+              id: u.id ? String(u.id) : `USR-${idx + 1}`,
+              name: u.name || "User",
+              username: u.username || `user${idx + 1}`,
+              password: u.password || "Admin2026",
+              role: u.role || "Teknisi Maintenance",
+              dept: u.dept || ""
+            }))
+          : users;
+
+        const payload = {
+          items: parsed.items,
+          trxIn: Array.isArray(parsed.trxIn) ? parsed.trxIn : [],
+          trxOut: Array.isArray(parsed.trxOut) ? parsed.trxOut : [],
+          users: restoredUsers,
+          masterRows: restoredMasterRows
+        };
+
+        const r = await postGas("restore_backup", payload);
+        if (r.ok) {
+          if (r.fallback) {
+            setItems(payload.items);
+            setTrxIn(payload.trxIn);
+            setTrxOut(payload.trxOut);
+            setUsers(payload.users);
+            setMasterRows(payload.masterRows);
+          }
+          notify(`Database berhasil direstore (${payload.items.length} sparepart)!`);
+        }
+      } catch (err) {
+        notify("Gagal membaca file backup JSON: " + err.message, "error");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function handleCsvImportFile(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const text = String(reader.result || "").replace(/^\uFEFF/, "");
+      const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      if (lines.length < 2) return notify("File CSV kosong.", "error");
+
+      const sampleLine = lines.find((l) => l.toUpperCase().includes("PART NAME")) || lines[0];
+      const delim = sampleLine.split(";").length > sampleLine.split(",").length ? ";" : ",";
+      let headerIdx = lines.findIndex((l) => l.toUpperCase().includes("PART NAME"));
+      if (headerIdx === -1) headerIdx = 0;
+
+      const headers = parseCsvLine(lines[headerIdx], delim).map((h) => h.toUpperCase());
+      const colIdx = (names) => headers.findIndex((h) => names.some((n) => h.includes(n)));
+
+      const iRak = colIdx(["RAK"]);
+      const iSelf = colIdx(["SELF ID"]);
+      const iName = colIdx(["PART NAME", "NAMA BARANG"]);
+      const iType = colIdx(["TYPE", "MODEL"]);
+      const iMfg = colIdx(["MFG", "MAKER"]);
+      const iMesin = colIdx(["MESIN", "LINE"]);
+      const iSimpan = colIdx(["SIMPAN", "LOKASI"]);
+      const iFas = colIdx(["FASILITAS"]);
+      const iStock = colIdx(["STOCK AKHIR", "STOK"]);
+      const iSafety = colIdx(["SAFETY"]);
+      const iRem = colIdx(["REMAINDER"]);
+      const iPrice = colIdx(["PRICE", "HARGA"]);
+      const iReg = colIdx(["REGRISTASI", "REGISTRASI", "NO. PART"]);
+      const iSup = colIdx(["SUPPLIER"]);
+      const iKet = colIdx(["KETERANGAN"]);
+
+      if (iName === -1) return notify("Kolom 'PART NAME' tidak ditemukan pada CSV.", "error");
+
+      const imported = [];
+      const ts = Date.now();
+      for (let r = headerIdx + 1; r < lines.length; r++) {
+        const cols = parseCsvLine(lines[r], delim);
+        const partName = cols[iName] || "";
+        if (!partName) continue;
+        imported.push({
+          id: `P2-${ts}-${imported.length + 1}`,
+          rak: iRak >= 0 ? (cols[iRak] || "") : "",
+          selfId: iSelf >= 0 ? (cols[iSelf] || "") : "",
+          partName,
+          type: iType >= 0 ? (cols[iType] || "") : "",
+          mfg: iMfg >= 0 ? (cols[iMfg] || "") : "",
+          mesin: iMesin >= 0 ? (cols[iMesin] || "") : "",
+          simpan: (iSimpan >= 0 && cols[iSimpan]) ? cols[iSimpan] : "WAREHOUSE",
+          fasilitas: (iFas >= 0 && cols[iFas]) ? cols[iFas] : "FACILITY",
+          stockAkhir: iStock >= 0 ? (Number(cols[iStock]) || 0) : 0,
+          safetyStock: iSafety >= 0 ? (Number(cols[iSafety]) || 0) : 1,
+          remainder: (iRem >= 0 && cols[iRem]) ? cols[iRem] : "OK",
+          price: iPrice >= 0 ? (Number(cols[iPrice]) || 0) : 0,
+          noPartReg: iReg >= 0 ? (cols[iReg] || "") : "",
+          supplier: iSup >= 0 ? (cols[iSup] || "") : "",
+          keterangan: iKet >= 0 ? (cols[iKet] || "") : "",
+          created_at: todayISO()
+        });
+      }
+
+      if (imported.length === 0) return notify("Tidak ada baris valid untuk diimpor.", "warn");
+      const res = await postGas("bulk_import_parts", { mode: csvMode, items: imported });
+      if (res.ok) {
+        if (res.fallback) {
+          setItems((prev) => (csvMode === "replace" ? imported : [...imported, ...prev]));
+        }
+        notify(`Berhasil mengimpor ${imported.length} sparepart (mode: ${csvMode})!`);
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  async function handleResetInitialMaster() {
+    if (!confirm(`Reset sheet MASTER_PART kembali ke master awal (${fallbackItems.length} item)? Perubahan stok saat ini akan ditimpa.`)) return;
+    const r = await postGas("bulk_import_parts", { mode: "replace", items: fallbackItems });
+    if (r.ok) {
+      if (r.fallback) setItems(fallbackItems);
+      notify(`MASTER_PART berhasil direset ke ${fallbackItems.length} item awal.`, "warn");
+    }
+  }
+
+  function exportCsv(useAll = false) {
+    const src = useAll ? items : filteredParts;
+    const headers = ["RAK/LEMARI","SELF ID","PART NAME","TYPE","MFG","MESIN","SIMPAN","FASILITAS/NON FAS.","STOCK AKHIR","SAFETY STOCK","BALANCE","JUDGE","REMAINDER","PRICE","TOTAL PRICE","NO. PART REGRISTASI","SUPPLIER","KETERANGAN"];
     const rows = [headers.join(",")];
-    filteredParts.forEach((it) => {
-      const { balance, judge } = calcItem(it);
-      rows.push([it.selfId, it.partName, it.type, it.mfg, it.mesin, it.simpan, it.stockAkhir, it.safetyStock, balance, judge, it.noPartReg]
+    src.forEach((it) => {
+      const { balance, judge, totalPrice } = calcItem(it);
+      rows.push([it.rak, it.selfId, it.partName, it.type, it.mfg, it.mesin, it.simpan, it.fasilitas, it.stockAkhir, it.safetyStock, balance, judge, it.remainder, it.price, totalPrice, it.noPartReg, it.supplier, it.keterangan]
         .map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(","));
     });
     const blob = new Blob(["\uFEFF" + rows.join("\r\n")], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `inventory_v2_${todayISO()}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerDownload(blob, `master_sparepart_v2_${todayISO()}.csv`);
+    notify("File CSV berhasil diunduh.");
+  }
+
+  function exportExcel(useAll = false) {
+    const src = useAll ? items : filteredParts;
+    let html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="UTF-8"></head><body><table border="1">`;
+    html += `<tr style="background:#6777ef;color:#fff;font-weight:bold;"><th>No</th><th>RAK/LEMARI</th><th>SELF ID</th><th>PART NAME</th><th>TYPE</th><th>MFG</th><th>MESIN</th><th>SIMPAN</th><th>FASILITAS/NON FAS.</th><th>STOCK AKHIR</th><th>SAFETY STOCK</th><th>BALANCE</th><th>JUDGE</th><th>REMAINDER</th><th>PRICE</th><th>TOTAL PRICE</th><th>NO. PART REGRISTASI</th><th>SUPPLIER</th><th>KETERANGAN</th></tr>`;
+    src.forEach((it, idx) => {
+      const { balance, judge, totalPrice } = calcItem(it);
+      html += `<tr><td>${idx + 1}</td><td>${escHtml(it.rak)}</td><td>${escHtml(it.selfId)}</td><td>${escHtml(it.partName)}</td><td>${escHtml(it.type)}</td><td>${escHtml(it.mfg)}</td><td>${escHtml(it.mesin)}</td><td>${escHtml(it.simpan)}</td><td>${escHtml(it.fasilitas)}</td><td>${it.stockAkhir}</td><td>${it.safetyStock}</td><td>${balance}</td><td>${escHtml(judge)}</td><td>${escHtml(it.remainder)}</td><td>${it.price}</td><td>${totalPrice}</td><td>${escHtml(it.noPartReg)}</td><td>${escHtml(it.supplier)}</td><td>${escHtml(it.keterangan)}</td></tr>`;
+    });
+    html += `</table></body></html>`;
+    const blob = new Blob(["\uFEFF" + html], { type: "application/vnd.ms-excel;charset=utf-8;" });
+    triggerDownload(blob, `Laporan_Stok_Sparepart_v2_${todayISO()}.xls`);
+    notify("File Excel (.xls) berhasil diunduh.");
   }
 
   function JudgeBadge({ judge }) {
@@ -354,6 +645,7 @@ export default function InventoryApp() {
     return <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-700">O AMAN</span>;
   }
 
+  // LOGIN SCREEN
   if (!authUser) {
     return (
       <div className="min-h-screen bg-[#f4f6f9] flex items-center justify-center p-4">
@@ -391,8 +683,8 @@ export default function InventoryApp() {
             </button>
             <div className="bg-slate-50 border border-slate-200 rounded-md p-3 text-[11px] text-slate-600 space-y-1">
               <div className="font-bold text-slate-700">Akun Bawaan (Password Awal: <code className="text-[#6777ef]">Admin2026</code>):</div>
-              <div>&bull; <strong>superadmin</strong> &mdash; Super Admin (Kelola Akun, Role &amp; Penuh)</div>
-              <div>&bull; <strong>admingudang</strong> &mdash; Admin Gudang (Masuk/Keluar, Transaksi &amp; Print Out)</div>
+              <div>&bull; <strong>superadmin</strong> &mdash; Super Admin (Kelola Akun, Role, Backup &amp; Penuh)</div>
+              <div>&bull; <strong>admingudang</strong> &mdash; Admin Gudang (Data Barang, Perusahaan, Transaksi &amp; Print)</div>
               <div>&bull; <strong>teknisi</strong> &mdash; Teknisi (Hanya Lihat &amp; Cari Barang)</div>
             </div>
           </form>
@@ -401,54 +693,154 @@ export default function InventoryApp() {
     );
   }
 
+  const isDataBarangActive = ["master-part", "master-mfg", "master-simpan"].includes(page);
+  const isPerusahaanActive = ["master-supplier", "master-mesin"].includes(page);
+
+  const simpleMasterConfig = {
+    "master-mfg": { title: "Master MFG / Maker", category: "mfg", placeholder: "Nama Maker / Merk (contoh: Keyence, SMC, Misumi)", rows: masterLists.mfg },
+    "master-simpan": { title: "Master Lokasi Simpan", category: "simpan", placeholder: "Nama Lokasi (contoh: WAREHOUSE, RAK 4R, Lemari Sliding Office)", rows: masterLists.simpan },
+    "master-supplier": { title: "Master Supplier", category: "supplier", placeholder: "Nama Perusahaan Supplier", rows: masterLists.supplier },
+    "master-mesin": { title: "Master Mesin / Line Tujuan", category: "mesin", placeholder: "Nama Mesin / Production Line (contoh: MCVT LINE, PUA LINE)", rows: masterLists.mesin }
+  }[page];
+
   return (
     <div className="min-h-screen flex">
-      <aside className="w-60 bg-white shadow-sm border-r border-slate-100 fixed inset-y-0 left-0 z-30 no-print hidden md:flex flex-col">
+      {mobileMenuOpen && <div onClick={() => setMobileMenuOpen(false)} className="fixed inset-0 bg-black/40 z-30 md:hidden no-print" />}
+
+      {/* SIDEBAR — SAMA PERSIS DENGAN VERSI OFFLINE */}
+      <aside className={`w-60 bg-white shadow-sm border-r border-slate-100 fixed inset-y-0 left-0 z-40 no-print flex flex-col transition-transform duration-200 ${mobileMenuOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"}`}>
         <div className="h-16 flex items-center justify-center font-extrabold tracking-widest text-sm text-[#191d21] border-b border-slate-100 px-3 text-center">
           INVENTORY SPAREPART 4R
-    </div>
-        <nav className="p-3 space-y-1 flex-1 overflow-y-auto text-sm">
-          <button onClick={() => setPage("dashboard")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="dashboard"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Dashboard</button>
-
-          <div className="pt-3 pb-1 px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400">Data Master</div>
-          <button onClick={() => setPage("master-part")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="master-part"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>
-            {canManageWarehouse ? `Data Sparepart (${items.length})` : `Cari Sparepart (${items.length})`}
+        </div>
+        <nav className="py-3 space-y-0.5 flex-1 overflow-y-auto text-[13.5px]">
+          <button
+            onClick={() => goPage("dashboard")}
+            className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="dashboard"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}
+          >
+            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 2c-5 5-7 8.5-7 12a7 7 0 0 0 14 0c0-3.5-2-7-7-12z"/></svg>
+            <span>Dashboard</span>
           </button>
+
+          <div className="pt-4 pb-1.5 px-5 text-[10px] font-bold uppercase tracking-widest text-[#a1a8ae]">DATA MASTER</div>
+
+          {/* DATA BARANG */}
+          <div>
+            <button
+              onClick={() => { if (!canManageWarehouse) goPage("master-part"); else setOpenDataBarang(!openDataBarang); }}
+              className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${isDataBarangActive?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}
+            >
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+              <span>{canManageWarehouse ? "Data Barang" : "Cari Barang"}</span>
+              {canManageWarehouse && <span className={`ml-auto text-[10px] transition-transform ${openDataBarang ? "rotate-90" : ""}`}>&#9656;</span>}
+            </button>
+            {canManageWarehouse && openDataBarang && (
+              <div className="bg-[#fafbfe] py-1 space-y-0.5 text-[13px]">
+                <button onClick={() => goPage("master-part")} className={`w-full flex items-center pl-11 pr-4 py-2 text-left ${page==="master-part"?"text-[#6777ef] font-semibold":"text-[#6c757d] hover:text-[#6777ef]"}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full mr-2.5 ${page==="master-part"?"bg-[#6777ef]":"bg-slate-300"}`} />
+                  <span>Nama Barang / Sparepart</span>
+                </button>
+                <button onClick={() => goPage("master-mfg")} className={`w-full flex items-center pl-11 pr-4 py-2 text-left ${page==="master-mfg"?"text-[#6777ef] font-semibold":"text-[#6c757d] hover:text-[#6777ef]"}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full mr-2.5 ${page==="master-mfg"?"bg-[#6777ef]":"bg-slate-300"}`} />
+                  <span>MFG / Maker</span>
+                </button>
+                <button onClick={() => goPage("master-simpan")} className={`w-full flex items-center pl-11 pr-4 py-2 text-left ${page==="master-simpan"?"text-[#6777ef] font-semibold":"text-[#6c757d] hover:text-[#6777ef]"}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full mr-2.5 ${page==="master-simpan"?"bg-[#6777ef]":"bg-slate-300"}`} />
+                  <span>Lokasi Simpan</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* PERUSAHAAN */}
+          {canManageWarehouse && (
+            <div>
+              <button
+                onClick={() => setOpenPerusahaan(!openPerusahaan)}
+                className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${isPerusahaanActive?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}
+              >
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="M13 8h4"/><path d="M13 12h4"/><path d="M13 16h4"/></svg>
+                <span>Perusahaan</span>
+                <span className={`ml-auto text-[10px] transition-transform ${openPerusahaan ? "rotate-90" : ""}`}>&#9656;</span>
+              </button>
+              {openPerusahaan && (
+                <div className="bg-[#fafbfe] py-1 space-y-0.5 text-[13px]">
+                  <button onClick={() => goPage("master-supplier")} className={`w-full flex items-center pl-11 pr-4 py-2 text-left ${page==="master-supplier"?"text-[#6777ef] font-semibold":"text-[#6c757d] hover:text-[#6777ef]"}`}>
+                    <span className={`w-1.5 h-1.5 rounded-full mr-2.5 ${page==="master-supplier"?"bg-[#6777ef]":"bg-slate-300"}`} />
+                    <span>Supplier</span>
+                  </button>
+                  <button onClick={() => goPage("master-mesin")} className={`w-full flex items-center pl-11 pr-4 py-2 text-left ${page==="master-mesin"?"text-[#6777ef] font-semibold":"text-[#6c757d] hover:text-[#6777ef]"}`}>
+                    <span className={`w-1.5 h-1.5 rounded-full mr-2.5 ${page==="master-mesin"?"bg-[#6777ef]":"bg-slate-300"}`} />
+                    <span>Mesin / Line Tujuan</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {canManageWarehouse && (
             <>
-              <div className="pt-3 pb-1 px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400">Transaksi</div>
-              <button onClick={() => setPage("barang-masuk")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="barang-masuk"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Barang Masuk</button>
-              <button onClick={() => setPage("barang-keluar")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="barang-keluar"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Barang Keluar</button>
+              <div className="pt-4 pb-1.5 px-5 text-[10px] font-bold uppercase tracking-widest text-[#a1a8ae]">TRANSAKSI</div>
+              <button onClick={() => goPage("barang-masuk")} className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="barang-masuk"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}>
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                <span>Barang Masuk</span>
+              </button>
+              <button onClick={() => goPage("barang-keluar")} className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="barang-keluar"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}>
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                <span>Barang Keluar</span>
+              </button>
 
-              <div className="pt-3 pb-1 px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400">Laporan &amp; Print Out</div>
-              <button onClick={() => setPage("laporan-stok")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="laporan-stok"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Laporan Stok</button>
-              <button onClick={() => setPage("laporan-masuk")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="laporan-masuk"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Laporan Masuk</button>
-              <button onClick={() => setPage("laporan-keluar")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="laporan-keluar"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Laporan Keluar</button>
+              <div className="pt-4 pb-1.5 px-5 text-[10px] font-bold uppercase tracking-widest text-[#a1a8ae]">LAPORAN</div>
+              <button onClick={() => goPage("laporan-stok")} className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="laporan-stok"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}>
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                <span>Stok</span>
+              </button>
+              <button onClick={() => goPage("laporan-masuk")} className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="laporan-masuk"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}>
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><polyline points="12 18 12 12"/><polyline points="9 15 12 12 15 15"/></svg>
+                <span>Barang Masuk</span>
+              </button>
+              <button onClick={() => goPage("laporan-keluar")} className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="laporan-keluar"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}>
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><polyline points="12 12 12 18"/><polyline points="9 15 12 18 15 15"/></svg>
+                <span>Barang Keluar</span>
+              </button>
             </>
           )}
 
+          {/* MANAJEMEN USER & DATA (SAMA PERSIS DENGAN VERSI OFFLINE) */}
           {isSuperAdmin && (
             <>
-              <div className="pt-3 pb-1 px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400">Manajemen User</div>
-              <button onClick={() => setPage("users")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="users"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Data Pengguna ({users.length})</button>
-              <button onClick={() => setPage("roles")} className={`w-full text-left px-3 py-2.5 rounded-md font-medium ${page==="roles"?"bg-[#f0f2ff] text-[#6777ef] font-semibold":"text-slate-600 hover:bg-slate-50"}`}>Hak Akses / Role</button>
+              <div className="pt-4 pb-1.5 px-5 text-[10px] font-bold uppercase tracking-widest text-[#a1a8ae]">MANAJEMEN USER &amp; DATA</div>
+              <button onClick={() => goPage("users")} className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="users"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}>
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                <span>Data Pengguna</span>
+              </button>
+              <button onClick={() => goPage("roles")} className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="roles"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}>
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span>Hak Akses / Role</span>
+              </button>
+              <button onClick={() => goPage("backup")} className={`w-full flex items-center gap-3 px-5 py-2.5 text-left font-medium border-l-[3px] ${page==="backup"?"bg-[#f0f2ff] text-[#6777ef] font-semibold border-[#6777ef]":"text-[#6c757d] border-transparent hover:bg-slate-50 hover:text-[#6777ef]"}`}>
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span>Backup &amp; Restore</span>
+              </button>
             </>
           )}
         </nav>
       </aside>
 
+      {/* MAIN AREA */}
       <div className="flex-1 md:ml-60 flex flex-col min-h-screen w-full">
         <header className="h-16 bg-[#6777ef] text-white px-5 flex items-center justify-between sticky top-0 z-20 shadow-sm no-print">
           <div className="flex items-center gap-3">
+            <button onClick={() => setMobileMenuOpen(!mobileMenuOpen)} className="md:hidden p-1.5 rounded hover:bg-white/15" title="Menu">
+              <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+            </button>
             <input
               type="text"
               value={search}
-              onChange={(e) => { setSearch(e.target.value); setCurPage(1); if (page === "dashboard") setPage("master-part"); }}
+              onChange={(e) => { setSearch(e.target.value); setCurPage(1); if (page === "dashboard") goPage("master-part"); }}
               placeholder="Cari Self ID, Part Name, Type..."
-              className="bg-white text-slate-800 rounded px-3 py-1.5 text-sm w-48 md:w-72 outline-none"
+              className="bg-white text-slate-800 rounded px-3 py-1.5 text-sm w-44 sm:w-72 outline-none"
             />
-            <span className={`hidden sm:inline-block text-xs px-2.5 py-1 rounded-full font-semibold ${syncStatus==="connected"?"bg-emerald-500/90":syncStatus==="fallback"?"bg-amber-500/90":"bg-white/20"}`}>
+            <span className={`hidden lg:inline-block text-xs px-2.5 py-1 rounded-full font-semibold ${syncStatus==="connected"?"bg-emerald-500/90":syncStatus==="fallback"?"bg-amber-500/90":"bg-white/20"}`}>
               {syncStatus === "connected" ? "Google Sheets Aktif" : syncStatus === "fallback" ? "Mode Demo Lokal" : syncStatus === "loading" ? "Menyinkronkan..." : "Error GAS"}
             </span>
           </div>
@@ -463,6 +855,7 @@ export default function InventoryApp() {
         </header>
 
         <main className="p-5 flex-1 space-y-5">
+          {/* DASHBOARD */}
           {page === "dashboard" && (
             <>
               <div className="bg-white rounded-md p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
@@ -516,7 +909,7 @@ export default function InventoryApp() {
               <div className="bg-white rounded-md shadow-sm overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
                   <h2 className="font-bold text-sm">Stok Mencapai Batas Minimum / Kurang ({stats.alertList.length} item)</h2>
-                  <button onClick={() => { setStatusFilter("■"); setPage("master-part"); }} className="text-xs text-[#6777ef] font-semibold hover:underline">Lihat di Master &rarr;</button>
+                  <button onClick={() => { setStatusFilter("■"); goPage("master-part"); }} className="text-xs text-[#6777ef] font-semibold hover:underline">Lihat di Master &rarr;</button>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -551,6 +944,68 @@ export default function InventoryApp() {
             </>
           )}
 
+          {/* SIMPLE MASTERS: MFG, LOKASI SIMPAN, SUPPLIER, MESIN / LINE TUJUAN */}
+          {canManageWarehouse && simpleMasterConfig && (
+            <div className="bg-white rounded-md shadow-sm p-5 space-y-4">
+              <div>
+                <h1 className="text-lg font-bold">{simpleMasterConfig.title}</h1>
+                <p className="text-xs text-slate-500">Daftar ini otomatis muncul sebagai pilihan di form Sparepart &amp; Transaksi.</p>
+              </div>
+              <form onSubmit={(e) => handleAddMaster(e, simpleMasterConfig.category)} className="flex flex-wrap gap-3 items-end">
+                <div className="flex-1 min-w-[240px]">
+                  <label className="block text-xs font-semibold mb-1">Tambah Data Baru</label>
+                  <input
+                    type="text"
+                    required
+                    value={newMasterVal}
+                    onChange={(e) => setNewMasterVal(e.target.value)}
+                    placeholder={simpleMasterConfig.placeholder}
+                    className="w-full border rounded px-3 py-2 text-xs outline-none focus:border-[#6777ef]"
+                  />
+                </div>
+                <button disabled={busy} type="submit" className="bg-[#6777ef] hover:bg-[#4e5ed6] text-white px-4 py-2 rounded text-xs font-semibold">
+                  {busy ? "Menyimpan..." : "+ Tambah"}
+                </button>
+              </form>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500 border-b">
+                    <tr>
+                      <th className="p-2.5 w-14">No</th>
+                      <th className="p-2.5">Nama</th>
+                      <th className="p-2.5 w-36">Sumber</th>
+                      <th className="p-2.5 w-28 text-center">Opsi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {simpleMasterConfig.rows.length === 0 ? (
+                      <tr><td colSpan={4} className="p-4 text-center text-slate-400">Belum ada data.</td></tr>
+                    ) : simpleMasterConfig.rows.map((row, idx) => (
+                      <tr key={row.name + idx} className="hover:bg-slate-50">
+                        <td className="p-2.5">{idx + 1}</td>
+                        <td className="p-2.5 font-bold">{row.name}</td>
+                        <td className="p-2.5">
+                          {row.fromSheet
+                            ? <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[11px] font-semibold">Master Sheet</span>
+                            : <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[11px]">Bawaan / Part</span>}
+                        </td>
+                        <td className="p-2.5 text-center">
+                          {row.fromSheet ? (
+                            <button onClick={() => handleDeleteMaster(row)} className="bg-[#fc544b] text-white px-2.5 py-1 rounded text-[11px]">Hapus</button>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">-</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* MASTER SPAREPART & LAPORAN STOK */}
           {(page === "master-part" || (page === "laporan-stok" && canManageWarehouse)) && (
             <div className="bg-white rounded-md shadow-sm p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -558,7 +1013,9 @@ export default function InventoryApp() {
                 {canManageWarehouse && (
                   <div className="flex flex-wrap gap-2 no-print">
                     {page === "master-part" && <button onClick={() => setPartModal({ mode: "add", data: {} })} className="bg-[#6777ef] text-white px-3 py-1.5 rounded text-xs font-semibold">+ Tambah Part</button>}
-                    <button onClick={exportCsv} className="bg-[#47c363] text-white px-3 py-1.5 rounded text-xs font-semibold">Export CSV</button>
+                    {page === "master-part" && isSuperAdmin && <button onClick={() => setCsvModalOpen(true)} className="bg-emerald-600 text-white px-3 py-1.5 rounded text-xs font-semibold">Import CSV</button>}
+                    <button onClick={() => exportExcel(false)} className="bg-[#47c363] text-white px-3 py-1.5 rounded text-xs font-semibold">Export Excel (.xls)</button>
+                    <button onClick={() => exportCsv(false)} className="bg-slate-200 text-slate-700 px-3 py-1.5 rounded text-xs font-semibold">Export CSV</button>
                     <button onClick={() => window.print()} className="bg-[#fc544b] text-white px-3 py-1.5 rounded text-xs font-semibold">Print PDF</button>
                   </div>
                 )}
@@ -635,6 +1092,7 @@ export default function InventoryApp() {
             </div>
           )}
 
+          {/* TRANSAKSI & LAPORAN MASUK / KELUAR */}
           {canManageWarehouse && (page === "barang-masuk" || page === "barang-keluar" || page === "laporan-masuk" || page === "laporan-keluar") && (() => {
             const isIn = page.includes("masuk");
             const isLap = page.includes("laporan");
@@ -667,7 +1125,7 @@ export default function InventoryApp() {
                         <th className="p-2.5">Tanggal</th>
                         <th className="p-2.5">Sparepart</th>
                         <th className="p-2.5 text-center">Qty</th>
-                        <th className="p-2.5">{isIn ? "Supplier" : "Mesin / Line"}</th>
+                        <th className="p-2.5">{isIn ? "Supplier" : "Mesin / Line Tujuan"}</th>
                         <th className="p-2.5">PIC</th>
                         {!isLap && <th className="p-2.5 text-center no-print">Opsi</th>}
                       </tr>
@@ -693,6 +1151,7 @@ export default function InventoryApp() {
             );
           })()}
 
+          {/* SUPER ADMIN: DATA PENGGUNA */}
           {isSuperAdmin && page === "users" && (
             <div className="bg-white rounded-md shadow-sm p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -734,6 +1193,7 @@ export default function InventoryApp() {
             </div>
           )}
 
+          {/* SUPER ADMIN: HAK AKSES / ROLE */}
           {isSuperAdmin && page === "roles" && (
             <div className="bg-white rounded-md shadow-sm p-5 space-y-4">
               <div>
@@ -768,9 +1228,91 @@ export default function InventoryApp() {
               </div>
             </div>
           )}
+
+          {/* SUPER ADMIN: BACKUP & RESTORE (SINKRON DENGAN OFFLINE & GOOGLE SHEETS) */}
+          {isSuperAdmin && page === "backup" && (
+            <div className="space-y-5">
+              <div className="bg-white rounded-md p-4 shadow-sm">
+                <h1 className="text-lg font-bold">Backup &amp; Restore Database</h1>
+                <p className="text-xs text-slate-500 mt-0.5">Cadangkan seluruh database Google Sheets ke file <code>.json</code> atau pulihkan file backup dari versi Offline maupun Online.</p>
+              </div>
+
+              <div className="bg-sky-50 border border-sky-200 text-sky-900 rounded-md p-3.5 text-xs">
+                <strong>Sinkronisasi Offline &harr; Online:</strong> File backup <code>.json</code> dari aplikasi versi <strong>Offline</strong> dapat langsung direstore di sini untuk memperbarui Google Sheets (dan sebaliknya).
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="bg-white rounded-md shadow-sm p-5 space-y-3">
+                  <h2 className="font-bold text-sm border-b pb-2">1. Backup Database (.json)</h2>
+                  <p className="text-xs text-slate-500">
+                    Unduh seluruh data sparepart (<strong>{items.length.toLocaleString("id-ID")}</strong> item), transaksi masuk (<strong>{trxIn.length}</strong>), transaksi keluar (<strong>{trxOut.length}</strong>), data perusahaan/master pendukung, dan akun pengguna ke satu file <code>.json</code>.
+                  </p>
+                  <button onClick={handleDownloadBackupJson} className="bg-[#6777ef] hover:bg-[#4e5ed6] text-white px-4 py-2 rounded text-xs font-semibold">
+                    Download Backup Database (.json)
+                  </button>
+                </div>
+
+                <div className="bg-white rounded-md shadow-sm p-5 space-y-3">
+                  <h2 className="font-bold text-sm border-b pb-2">2. Restore dari File Backup (.json)</h2>
+                  <p className="text-xs text-slate-500">
+                    Pulihkan seluruh database Google Sheets dari file <code>.json</code> hasil backup sebelumnya (mendukung format backup Online maupun Offline).
+                  </p>
+                  <button disabled={busy} onClick={() => jsonRestoreRef.current?.click()} className="bg-[#47c363] hover:bg-[#35a84f] text-white px-4 py-2 rounded text-xs font-semibold">
+                    {busy ? "Memproses Restore..." : "Pilih File Backup (.json)"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-md shadow-sm p-5 space-y-3">
+                <h2 className="font-bold text-sm border-b pb-2">3. Import CSV Massal, Export Excel &amp; Reset Master Awal</h2>
+                <div className="flex flex-wrap gap-2.5 pt-1">
+                  <button disabled={busy} onClick={() => setCsvModalOpen(true)} className="bg-[#47c363] hover:bg-[#35a84f] text-white px-4 py-2 rounded text-xs font-semibold">
+                    Import Sparepart dari File CSV
+                  </button>
+                  <button onClick={() => exportExcel(true)} className="bg-slate-200 hover:bg-slate-300 text-slate-800 px-4 py-2 rounded text-xs font-semibold">
+                    Export Semua Master ke Excel (.xls)
+                  </button>
+                  <button onClick={() => exportCsv(true)} className="bg-slate-200 hover:bg-slate-300 text-slate-800 px-4 py-2 rounded text-xs font-semibold">
+                    Export Semua Master ke CSV
+                  </button>
+                  <button disabled={busy} onClick={handleResetInitialMaster} className="bg-[#fc544b] hover:bg-[#e03e36] text-white px-4 py-2 rounded text-xs font-semibold">
+                    Reset ke Master Part Awal ({fallbackItems.length.toLocaleString("id-ID")} Item)
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </main>
       </div>
 
+      {/* HIDDEN FILE INPUTS */}
+      <input ref={jsonRestoreRef} type="file" accept=".json" className="hidden" onChange={handleRestoreJsonFile} />
+      <input ref={csvImportRef} type="file" accept=".csv,.txt" className="hidden" onChange={handleCsvImportFile} />
+
+      {/* MODAL CSV IMPORT */}
+      {csvModalOpen && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-lg shadow-xl w-full max-w-md p-5 space-y-3 text-xs">
+            <h3 className="text-base font-bold border-b pb-2">Import Data Sparepart (CSV)</h3>
+            <div className="bg-sky-50 border border-sky-200 text-sky-900 rounded p-3">
+              Gunakan file <code>data/master_part_v2_4r_import.csv</code> atau file Excel yang sudah di-<strong>Save As &rarr; CSV UTF-8 (.csv)</strong>.
+            </div>
+            <div>
+              <label className="font-semibold block mb-1">Mode Import ke Google Sheets:</label>
+              <select value={csvMode} onChange={(e) => setCsvMode(e.target.value)} className="w-full border rounded p-2">
+                <option value="append">Tambahkan ke data yang sudah ada (Append)</option>
+                <option value="replace">Timpa seluruh MASTER_PART saat ini (Replace)</option>
+              </select>
+            </div>
+            <div className="flex justify-end gap-2 pt-3 border-t">
+              <button type="button" onClick={() => setCsvModalOpen(false)} className="px-4 py-2 bg-slate-200 rounded font-semibold">Batal</button>
+              <button type="button" onClick={() => { setCsvModalOpen(false); csvImportRef.current?.click(); }} className="px-4 py-2 bg-[#47c363] text-white rounded font-semibold">Pilih File CSV</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL PART */}
       {partModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
           <form onSubmit={handleSavePart} className="bg-white rounded-lg shadow-xl w-full max-w-xl max-h-[90vh] overflow-y-auto p-5 space-y-3 text-xs">
@@ -780,15 +1322,31 @@ export default function InventoryApp() {
               <div><label className="font-semibold">Self ID</label><input name="selfId" defaultValue={partModal.data?.selfId || ""} className="w-full border rounded p-2 mt-1" /></div>
               <div className="col-span-2"><label className="font-semibold">Part Name *</label><input name="partName" required defaultValue={partModal.data?.partName || ""} className="w-full border rounded p-2 mt-1" /></div>
               <div><label className="font-semibold">Type</label><input name="type" defaultValue={partModal.data?.type || ""} className="w-full border rounded p-2 mt-1" /></div>
-              <div><label className="font-semibold">MFG</label><input name="mfg" defaultValue={partModal.data?.mfg || ""} className="w-full border rounded p-2 mt-1" /></div>
-              <div><label className="font-semibold">Mesin / Line</label><input name="mesin" defaultValue={partModal.data?.mesin || ""} className="w-full border rounded p-2 mt-1" /></div>
-              <div><label className="font-semibold">Simpan</label><input name="simpan" defaultValue={partModal.data?.simpan || "WAREHOUSE"} className="w-full border rounded p-2 mt-1" /></div>
+              <div>
+                <label className="font-semibold">MFG / Maker</label>
+                <input name="mfg" list="dl-mfg" defaultValue={partModal.data?.mfg || ""} className="w-full border rounded p-2 mt-1" />
+                <datalist id="dl-mfg">{masterLists.mfg.map((m) => <option key={m.name} value={m.name} />)}</datalist>
+              </div>
+              <div>
+                <label className="font-semibold">Mesin / Line</label>
+                <input name="mesin" list="dl-mesin" defaultValue={partModal.data?.mesin || ""} className="w-full border rounded p-2 mt-1" />
+                <datalist id="dl-mesin">{masterLists.mesin.map((m) => <option key={m.name} value={m.name} />)}</datalist>
+              </div>
+              <div>
+                <label className="font-semibold">Lokasi Simpan</label>
+                <input name="simpan" list="dl-simpan" defaultValue={partModal.data?.simpan || "WAREHOUSE"} className="w-full border rounded p-2 mt-1" />
+                <datalist id="dl-simpan">{masterLists.simpan.map((s) => <option key={s.name} value={s.name} />)}</datalist>
+              </div>
               <div><label className="font-semibold">Stock Akhir *</label><input type="number" name="stockAkhir" required min="0" defaultValue={partModal.data?.stockAkhir ?? 0} className="w-full border rounded p-2 mt-1" /></div>
               <div><label className="font-semibold">Safety Stock *</label><input type="number" name="safetyStock" required min="0" defaultValue={partModal.data?.safetyStock ?? 1} className="w-full border rounded p-2 mt-1" /></div>
               <div><label className="font-semibold">No. Part Reg</label><input name="noPartReg" defaultValue={partModal.data?.noPartReg || ""} className="w-full border rounded p-2 mt-1" /></div>
               <div><label className="font-semibold">Fasilitas</label><select name="fasilitas" defaultValue={partModal.data?.fasilitas || "FACILITY"} className="w-full border rounded p-2 mt-1"><option value="FACILITY">FACILITY</option><option value="NON-FACILITY">NON-FACILITY</option></select></div>
               <div><label className="font-semibold">Price</label><input type="number" name="price" defaultValue={partModal.data?.price ?? 0} className="w-full border rounded p-2 mt-1" /></div>
-              <div><label className="font-semibold">Supplier</label><input name="supplier" defaultValue={partModal.data?.supplier || ""} className="w-full border rounded p-2 mt-1" /></div>
+              <div>
+                <label className="font-semibold">Supplier</label>
+                <input name="supplier" list="dl-sup" defaultValue={partModal.data?.supplier || ""} className="w-full border rounded p-2 mt-1" />
+                <datalist id="dl-sup">{masterLists.supplier.map((s) => <option key={s.name} value={s.name} />)}</datalist>
+              </div>
               <input type="hidden" name="remainder" value={partModal.data?.remainder || "OK"} />
               <div className="col-span-2"><label className="font-semibold">Keterangan</label><input name="keterangan" defaultValue={partModal.data?.keterangan || ""} className="w-full border rounded p-2 mt-1" /></div>
             </div>
@@ -800,6 +1358,7 @@ export default function InventoryApp() {
         </div>
       )}
 
+      {/* MODAL TRANSAKSI */}
       {trxModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
           <form onSubmit={handleSaveTrx} className="bg-white rounded-lg shadow-xl w-full max-w-md p-5 space-y-3 text-xs">
@@ -815,8 +1374,10 @@ export default function InventoryApp() {
             <div><label className="font-semibold">Jumlah *</label><input type="number" name="qty" required min="1" defaultValue={1} className="w-full border rounded p-2 mt-1" /></div>
             <div>
               <label className="font-semibold">{trxModal === "in" ? "Supplier *" : "Mesin / Line Tujuan *"}</label>
-              <input name="partner" list="dl-lines" required className="w-full border rounded p-2 mt-1" />
-              <datalist id="dl-lines">{DEFAULT_LINES.map((l) => <option key={l} value={l} />)}</datalist>
+              <input name="partner" list="dl-partner" required placeholder={trxModal === "in" ? "Pilih / ketik Supplier" : "Pilih / ketik Mesin / Line"} className="w-full border rounded p-2 mt-1" />
+              <datalist id="dl-partner">
+                {(trxModal === "in" ? masterLists.supplier : masterLists.mesin).map((x) => <option key={x.name} value={x.name} />)}
+              </datalist>
             </div>
             <div><label className="font-semibold">Catatan</label><input name="catatan" className="w-full border rounded p-2 mt-1" /></div>
             <div className="flex justify-end gap-2 pt-3 border-t">
@@ -827,6 +1388,7 @@ export default function InventoryApp() {
         </div>
       )}
 
+      {/* MODAL USER */}
       {userModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
           <form onSubmit={handleSaveUser} className="bg-white rounded-lg shadow-xl w-full max-w-md p-5 space-y-3 text-xs">
